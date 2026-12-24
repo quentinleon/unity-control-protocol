@@ -300,13 +300,10 @@ pub fn list_running_unity_editors() -> Vec<UnityEditorProcess> {
 /// keeps compiling, importing, and reloading while unfocused (the bridge queues player-loop
 /// updates for it), and the former "nudge every few seconds while waiting" behaviour was the
 /// single biggest reason Unity kept stealing focus from the terminal and the IDE.
-pub fn focus_unity_editor(project: &Path) -> Result<bool, UcpError> {
+pub fn focus_unity_editor(pid: u32) -> Result<bool, UcpError> {
     if !focus_nudges_enabled() {
         return Ok(false);
     }
-    let Some(pid) = unity_editor_pid_for_project(project) else {
-        return Ok(false);
-    };
 
     focus_process_window(pid)
 }
@@ -760,7 +757,7 @@ pub fn answer_unity_dialog(project: &Path, label: &str) -> Result<Option<String>
     Ok(None)
 }
 
-fn handle_process_startup_dialogs(
+pub(crate) fn handle_process_startup_dialogs(
     pid: u32,
     policy: config::StartupDialogPolicy,
 ) -> Result<Vec<String>, UcpError> {
