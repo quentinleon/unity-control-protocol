@@ -47,6 +47,45 @@ struct EditorStatusResponse {
     updating: bool,
 }
 
+/// The project's editor process, found once by scanning every process on the machine and after
+/// that only checked by its pid. The scan reads each process's command line, so repeating it on
+/// every poll costs more than everything else the waits below do.
+struct EditorProcess<'a> {
+    project: &'a Path,
+    pid: Option<u32>,
+}
+
+impl<'a> EditorProcess<'a> {
+    fn find(project: &'a Path) -> Self {
+        Self {
+            project,
+            pid: discovery::unity_editor_pid_for_project(project),
+        }
+    }
+
+    /// The live pid. Scans again only when the known process is gone, in case it was restarted.
+    fn pid(&mut self) -> Option<u32> {
+        if !self.pid.is_some_and(discovery::is_process_running) {
+            self.pid = discovery::unity_editor_pid_for_project(self.project);
+        }
+        self.pid
+    }
+
+    fn focus(&mut self) -> bool {
+        self.pid()
+            .is_some_and(|pid| discovery::focus_unity_editor(pid).unwrap_or(false))
+    }
+
+    fn answer_startup_dialogs(&mut self, policy: StartupDialogPolicy) -> Vec<String> {
+        if matches!(policy, StartupDialogPolicy::Manual) {
+            return Vec::new();
+        }
+        self.pid()
+            .and_then(|pid| discovery::handle_process_startup_dialogs(pid, policy).ok())
+            .unwrap_or_default()
+    }
+}
+
 pub async fn wait_for_bridge(
     project: &Path,
     previous_lock: Option<&LockFile>,
@@ -54,7 +93,8 @@ pub async fn wait_for_bridge(
     dialog_policy: StartupDialogPolicy,
     mode: WaitMode,
 ) -> anyhow::Result<BridgeWaitOutcome> {
-    if !discovery::is_unity_editor_running_for_project(project) {
+    let mut editor = EditorProcess::find(project);
+    if editor.pid.is_none() {
         return Ok(BridgeWaitOutcome {
             status: WaitStatus::EditorNotRunning,
             nudged_editor: false,
@@ -67,7 +107,7 @@ pub async fn wait_for_bridge(
     let start = Instant::now();
     let previous_token = previous_lock.map(|lock| lock.token.as_str());
     let mut bridge_went_down = false;
-    let mut nudged_editor = discovery::focus_unity_editor(project).unwrap_or(false);
+    let mut nudged_editor = editor.focus();
     let mut last_nudge = start;
     let mut handled_dialogs = Vec::new();
 
@@ -145,17 +185,14 @@ pub async fn wait_for_bridge(
             }
         }
 
-        if let Ok(newly_handled) = discovery::handle_unity_startup_dialogs(project, dialog_policy) {
-            for handled in newly_handled {
-                if !handled_dialogs.contains(&handled) {
-                    handled_dialogs.push(handled);
-                }
+        for handled in editor.answer_startup_dialogs(dialog_policy) {
+            if !handled_dialogs.contains(&handled) {
+                handled_dialogs.push(handled);
             }
         }
 
         if last_nudge.elapsed() >= Duration::from_secs(10) {
-            nudged_editor =
-                discovery::focus_unity_editor(project).unwrap_or(false) || nudged_editor;
+            nudged_editor = editor.focus() || nudged_editor;
             last_nudge = Instant::now();
         }
 
@@ -188,7 +225,8 @@ pub async fn wait_for_editor_settle(
     timeout_secs: u64,
     dialog_policy: StartupDialogPolicy,
 ) -> anyhow::Result<EditorSettleOutcome> {
-    if !discovery::is_unity_editor_running_for_project(project) {
+    let mut editor = EditorProcess::find(project);
+    if editor.pid.is_none() {
         return Ok(EditorSettleOutcome {
             status: EditorSettleStatus::EditorNotRunning,
         });
@@ -200,7 +238,7 @@ pub async fn wait_for_editor_settle(
     let start = Instant::now();
     let previous_token = previous_lock.map(|lock| lock.token.as_str());
     let mut bridge_went_down = false;
-    let mut nudged_editor = discovery::focus_unity_editor(project).unwrap_or(false);
+    let mut nudged_editor = editor.focus();
     let mut last_nudge = start;
     let mut handled_dialogs = Vec::new();
     let mut stable_since: Option<Instant> = None;
@@ -210,7 +248,7 @@ pub async fn wait_for_editor_settle(
             anyhow::bail!("Unity editor did not settle after waiting {max_wait}s");
         }
 
-        if !discovery::is_unity_editor_running_for_project(project) {
+        if editor.pid().is_none() {
             return Ok(EditorSettleOutcome {
                 status: EditorSettleStatus::EditorNotRunning,
             });
@@ -272,17 +310,14 @@ pub async fn wait_for_editor_settle(
             stable_since = None;
         }
 
-        if let Ok(newly_handled) = discovery::handle_unity_startup_dialogs(project, dialog_policy) {
-            for handled in newly_handled {
-                if !handled_dialogs.contains(&handled) {
-                    handled_dialogs.push(handled);
-                }
+        for handled in editor.answer_startup_dialogs(dialog_policy) {
+            if !handled_dialogs.contains(&handled) {
+                handled_dialogs.push(handled);
             }
         }
 
         if last_nudge.elapsed() >= Duration::from_secs(2) {
-            nudged_editor =
-                discovery::focus_unity_editor(project).unwrap_or(false) || nudged_editor;
+            nudged_editor = editor.focus() || nudged_editor;
             last_nudge = Instant::now();
         }
 
