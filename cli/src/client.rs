@@ -8,6 +8,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
+/// The bridge answers the WebSocket upgrade from a background thread, so even a busy editor does
+/// this at once. One that accepts the socket and says nothing is wedged.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct BridgeClient {
@@ -26,6 +30,21 @@ pub struct BridgeClient {
 
 impl BridgeClient {
     pub async fn connect(lock: &LockFile) -> Result<Self, UcpError> {
+        Self::connect_within(lock, CONNECT_TIMEOUT).await
+    }
+
+    /// Connect, giving up after `limit`.
+    pub async fn connect_within(lock: &LockFile, limit: Duration) -> Result<Self, UcpError> {
+        tokio::time::timeout(limit, Self::connect_unbounded(lock))
+            .await
+            .unwrap_or_else(|_| {
+                Err(UcpError::ConnectionFailed(format!(
+                    "the bridge accepted the connection but did not answer within {limit:?}"
+                )))
+            })
+    }
+
+    async fn connect_unbounded(lock: &LockFile) -> Result<Self, UcpError> {
         let addr = format!("127.0.0.1:{}", lock.port);
         tracing::debug!("Connecting to bridge at ws://{addr}");
 
@@ -390,6 +409,20 @@ mod tests {
             UcpError::RequestTimeout { method, .. } => assert_eq!(method, "editor/status"),
             other => panic!("expected RequestTimeout, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn connect_gives_up_on_a_listener_that_never_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _open = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let connected =
+            BridgeClient::connect_within(&fake_lock(port), Duration::from_millis(200)).await;
+        assert!(matches!(connected, Err(UcpError::ConnectionFailed(_))));
     }
 
     #[tokio::test]

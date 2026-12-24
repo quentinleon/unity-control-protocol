@@ -311,13 +311,22 @@ namespace UCP.Bridge
                     // Read HTTP upgrade request (may arrive in multiple segments)
                     var requestBuilder = new StringBuilder();
                     var buffer = new byte[4096];
+                    var hungUp = false;
                     do
                     {
                         int read = await stream.ReadAsync(buffer, 0, buffer.Length, ct);
-                        if (read == 0) { tcp.Close(); continue; }
+                        if (read == 0) { hungUp = true; break; }
                         requestBuilder.Append(Encoding.UTF8.GetString(buffer, 0, read));
                     }
                     while (!requestBuilder.ToString().Contains("\r\n\r\n") && stream.DataAvailable);
+
+                    // Leave the read loop first: its condition would ask the closed stream for
+                    // data, and that ObjectDisposedException ends the accept loop for good.
+                    if (hungUp)
+                    {
+                        tcp.Close();
+                        continue;
+                    }
 
                     var request = requestBuilder.ToString();
 

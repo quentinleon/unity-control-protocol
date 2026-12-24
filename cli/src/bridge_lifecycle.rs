@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::client::BridgeClient;
+use crate::client::{BridgeClient, CONNECT_TIMEOUT};
 use crate::config::LockFile;
 use crate::config::StartupDialogPolicy;
 use crate::discovery;
+use crate::error::UcpError;
 use crate::output;
 use serde::Deserialize;
 
@@ -95,8 +96,9 @@ pub async fn wait_for_bridge(
         }
 
         match discovery::read_lock_file(project) {
-            Ok(lock) => match BridgeClient::connect(&lock).await {
+            Ok(lock) => match connect_in_time(&lock, start, max_wait).await {
                 Ok(mut client) => {
+                    client.set_request_timeout(Some(time_left(start, max_wait)));
                     let handshake = client.handshake().await;
                     client.close().await;
                     // The socket answers from a background thread; "available" has to mean the
@@ -163,6 +165,22 @@ pub async fn wait_for_bridge(
     }
 }
 
+async fn connect_in_time(
+    lock: &LockFile,
+    start: Instant,
+    max_wait_secs: u64,
+) -> Result<BridgeClient, UcpError> {
+    BridgeClient::connect_within(lock, time_left(start, max_wait_secs).min(CONNECT_TIMEOUT)).await
+}
+
+/// What remains of a wait, for the calls made inside it: a bridge that never answers must end in
+/// the wait's own timeout. At least a second, so the last round can still succeed.
+fn time_left(start: Instant, max_wait_secs: u64) -> Duration {
+    Duration::from_secs(max_wait_secs)
+        .saturating_sub(start.elapsed())
+        .max(Duration::from_secs(1))
+}
+
 fn maybe_report_editor_log_failure(project: &Path) {
     let diagnosis = crate::editor_diagnosis::diagnose(project);
     if diagnosis.is_empty() {
@@ -219,8 +237,9 @@ pub async fn wait_for_editor_settle(
         let mut editor_is_busy = true;
 
         match discovery::read_lock_file(project) {
-            Ok(lock) => match BridgeClient::connect(&lock).await {
+            Ok(lock) => match connect_in_time(&lock, start, max_wait).await {
                 Ok(mut client) => {
+                    client.set_request_timeout(Some(time_left(start, max_wait)));
                     if client.handshake().await.is_ok() {
                         let token_changed = previous_token
                             .map(|token| lock.token != token)
