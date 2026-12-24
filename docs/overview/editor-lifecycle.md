@@ -62,6 +62,10 @@ List Unity editor processes discovered by UCP, including PID, project path, and 
 ucp editor ps
 ```
 
+## Memory check before launching
+
+When other projects' editors are already open, UCP launches another one only if at least 12 GB of memory can still be allocated. On Windows that counts the commit limit (RAM plus page file), which often runs out long before free RAM does. Set `UCP_MIN_FREE_MEMORY_GB` to change the threshold, or to `0` to turn the check off. The first editor on a machine always starts.
+
 ## Unity executable resolution
 
 UCP resolves the Unity executable in this order:

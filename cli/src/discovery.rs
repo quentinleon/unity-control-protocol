@@ -362,7 +362,7 @@ fn normalize_dialog_label(value: &str) -> String {
         .collect()
 }
 
-fn normalize_path(path: &Path) -> String {
+pub(crate) fn normalize_path(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let normalized = resolved.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {

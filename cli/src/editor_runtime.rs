@@ -158,6 +158,8 @@ pub async fn start_editor(
         }
     }
 
+    crate::launch_memory::check(project)?;
+
     // Final guard against launching a second editor on a project that already has one.
     // `ensure_editor_running` checks earlier, but a close/open race (or two concurrent
     // `ucp open` calls) can leave a window where the existing process reappears between

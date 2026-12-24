@@ -8,6 +8,7 @@ mod editor_diagnosis;
 mod editor_runtime;
 mod editor_state;
 mod error;
+mod launch_memory;
 mod output;
 mod protocol;
 mod release_check;
