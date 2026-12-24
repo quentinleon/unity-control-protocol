@@ -5,10 +5,15 @@ use serde_json::Value;
 
 use crate::output;
 
+use crate::client::BridgeClient;
+use crate::config::LockFile;
+
 use super::{Context, UnityLifecyclePolicy};
 
 /// How long to wait, after the editor settles, for the tracked compilation to report completion.
 const DIAGNOSTICS_POLL_SECS: u64 = 15;
+/// How often to ask whether the tracked compilation has already failed.
+const FAILURE_POLL: Duration = Duration::from_millis(250);
 /// Cap on per-assembly compiler messages printed in human mode (full set is in --json).
 const MAX_PRINTED_MESSAGES: usize = 50;
 
@@ -59,13 +64,24 @@ pub async fn run(no_wait: bool, ctx: &Context) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let lifecycle = super::await_unity_lifecycle(
-        &project,
-        Some(&lock),
-        UnityLifecyclePolicy::restart_then_settle("Waiting for compilation...", "compilation", 5),
-        ctx,
-    )
-    .await?;
+    // A compile that fails never reloads the domain, so waiting for the bridge to restart only
+    // burns the whole "is it stable?" window. Watch for the failure alongside the normal wait and
+    // report it as soon as the bridge has it; every other outcome still goes through the wait.
+    let lifecycle = tokio::select! {
+        diagnostics = wait_for_failed_compile(&lock, request_id) => {
+            return report(ctx, "stable", Some(diagnostics), None);
+        }
+        lifecycle = super::await_unity_lifecycle(
+            &project,
+            Some(&lock),
+            UnityLifecyclePolicy::restart_then_settle(
+                "Waiting for compilation...",
+                "compilation",
+                5,
+            ),
+            ctx,
+        ) => lifecycle?,
+    };
 
     let bridge_status = match lifecycle
         .bridge_status
@@ -81,6 +97,16 @@ pub async fn run(no_wait: bool, ctx: &Context) -> anyhow::Result<()> {
     // bridges without `compile/diagnostics` return None, in which case we keep the previous
     // behavior (report completion without an error breakdown) rather than failing.
     let diagnostics = collect_compile_diagnostics(ctx, request_id).await;
+    report(ctx, bridge_status, diagnostics, Some(&lifecycle))
+}
+
+/// Print the outcome and turn compiler errors into a failing exit.
+fn report(
+    ctx: &Context,
+    bridge_status: &str,
+    diagnostics: Option<Value>,
+    lifecycle: Option<&super::UnityLifecycleOutcome>,
+) -> anyhow::Result<()> {
     let (error_count, warning_count) = match &diagnostics {
         Some(d) => (
             d.get("errorCount").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -101,7 +127,9 @@ pub async fn run(no_wait: bool, ctx: &Context) -> anyhow::Result<()> {
     if let Some(d) = &diagnostics {
         result["diagnostics"] = d.clone();
     }
-    let result = super::attach_lifecycle_log_status(result, &lifecycle);
+    if let Some(lifecycle) = lifecycle {
+        result = super::attach_lifecycle_log_status(result, lifecycle);
+    }
 
     if failed {
         if !ctx.json {
@@ -139,6 +167,60 @@ pub async fn run(no_wait: bool, ctx: &Context) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Resolves with the diagnostics once the compile we asked for has finished with errors and the
+/// editor is idle again. Never resolves otherwise (success, an older bridge, a reload that takes
+/// the socket down), so it is only useful raced against the regular lifecycle wait.
+async fn wait_for_failed_compile(lock: &LockFile, request_id: Option<i64>) -> Value {
+    if let Some(id) = request_id {
+        if let Some(diagnostics) = poll_failed_compile(lock, id).await {
+            return diagnostics;
+        }
+    }
+    std::future::pending().await
+}
+
+async fn poll_failed_compile(lock: &LockFile, request_id: i64) -> Option<Value> {
+    // The pre-compile lock on purpose: if its bridge goes away the domain is reloading, which a
+    // failed compile never does.
+    let mut client = BridgeClient::connect(lock).await.ok()?;
+    client.handshake().await.ok()?;
+
+    // Refresh and the explicit request can compile twice under one id, so the failure has to
+    // hold for two polls in a row before it counts.
+    let mut seen_before = false;
+    loop {
+        let diagnostics = client
+            .call("compile/diagnostics", serde_json::json!({}))
+            .await
+            .ok()?;
+        let status = client
+            .call("editor/status", serde_json::json!({}))
+            .await
+            .ok()?;
+        let failed = is_settled_failure(&diagnostics, &status, request_id);
+        if failed && seen_before {
+            client.close().await;
+            return Some(diagnostics);
+        }
+        seen_before = failed;
+        tokio::time::sleep(FAILURE_POLL).await;
+    }
+}
+
+fn is_settled_failure(diagnostics: &Value, editor_status: &Value, request_id: i64) -> bool {
+    let busy = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    diagnostics.get("status").and_then(Value::as_str) == Some("completed")
+        && diagnostics.get("requestId").and_then(Value::as_i64) == Some(request_id)
+        && diagnostics
+            .get("errorCount")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0
+        && !busy(diagnostics, "compiling")
+        && !busy(editor_status, "compiling")
+        && !busy(editor_status, "updating")
 }
 
 /// Poll `compile/diagnostics` until the tracked compilation reports completion (or we time out).
@@ -224,5 +306,50 @@ fn print_messages(diagnostics: Option<&Value>) {
             "  ... {} more message(s); use --json for the full list",
             ordered.len() - MAX_PRINTED_MESSAGES
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const IDLE: fn() -> Value = || json!({"compiling": false, "updating": false});
+
+    fn diagnostics(status: &str, request_id: i64, errors: i64, compiling: bool) -> Value {
+        json!({
+            "status": status, "requestId": request_id, "errorCount": errors, "compiling": compiling
+        })
+    }
+
+    #[test]
+    fn a_finished_compile_with_errors_is_a_settled_failure() {
+        assert!(is_settled_failure(
+            &diagnostics("completed", 7, 2, false),
+            &IDLE(),
+            7
+        ));
+    }
+
+    #[test]
+    fn anything_else_keeps_waiting() {
+        for not_yet in [
+            diagnostics("completed", 7, 0, false),
+            diagnostics("compiling", 7, 2, false),
+            diagnostics("completed", 6, 2, false),
+            diagnostics("completed", 7, 2, true),
+        ] {
+            assert!(!is_settled_failure(&not_yet, &IDLE(), 7), "{not_yet}");
+        }
+        for busy in [
+            json!({"compiling": true, "updating": false}),
+            json!({"compiling": false, "updating": true}),
+        ] {
+            assert!(!is_settled_failure(
+                &diagnostics("completed", 7, 2, false),
+                &busy,
+                7
+            ));
+        }
     }
 }
